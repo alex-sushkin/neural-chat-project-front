@@ -1,142 +1,330 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
+import {
+    Button,
+    Textarea,
+    Modal,
+    ModalContent,
+    ModalHeader,
+    ModalBody,
+    ModalFooter,
+    Checkbox,
+    useDisclosure,
+} from '@heroui/react';
 import { apiRequest, getCurrentUserId } from '../../../lib/api';
 import { getSocket } from '../../../lib/socket';
+import ContextMenu from '../../../components/ui/ContextMenu';
+import Message from '../../../components/chat/Message';
+import AIModal from '../../../components/ui/AIModal';
 
-type Message = { id: number; content: string; isAI: boolean; createdAt: string; sender: { id: number; username: string } };
+type Message = {
+    id: number;
+    content: string;
+    isAI: boolean;
+    createdAt: string;
+    sender: { id: number; username: string };
+};
 
 export default function ChatPage() {
-  const params = useParams();
-  const id = Number(params?.id);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState('');
-  const [aiOpen, setAiOpen] = useState(false);
-  const [aiPrompt, setAiPrompt] = useState('');
-  const [useHistory, setUseHistory] = useState(true);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editingText, setEditingText] = useState('');
-  const me = getCurrentUserId();
-  const endRef = useRef<HTMLDivElement>(null);
+    const params = useParams();
+    const router = useRouter();
+    const id = Number(params?.id);
+    const [messages, setMessages] = useState<Message[]>([]);
+    const [input, setInput] = useState('');
+    const [aiPrompt, setAiPrompt] = useState('');
+    const [useHistory, setUseHistory] = useState(true);
+    const [editingId, setEditingId] = useState<number | null>(null);
+    const [editingText, setEditingText] = useState('');
+    const [contextMenu, setContextMenu] = useState<{
+        x: number;
+        y: number;
+        messageId: number;
+    } | null>(null);
+    const [sending, setSending] = useState(false);
+    const [askingAI, setAskingAI] = useState(false);
+    const {
+        isOpen: aiOpen,
+        onOpen: openAI,
+        onClose: closeAI,
+    } = useDisclosure();
+    const me = getCurrentUserId();
+    const endRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    apiRequest<Message[]>(`/conversations/${id}/messages`).then(setMessages);
-    const s = getSocket();
-    s.emit('join:conversation', id);
-    s.on('message:new', (m: Message) => {
-      if (m && (m as any).conversationId === id) setMessages((prev) => [...prev, m]);
-    });
-    s.on('message:updated', (m: Message) => {
-      setMessages((prev) => prev.map((x) => (x.id === (m as any).id ? { ...x, ...m } : x)));
-    });
-    s.on('message:deleted', (payload: any) => {
-      setMessages((prev) => prev.filter((x) => x.id !== payload.id));
-    });
-    return () => {
-      s.emit('leave:conversation', id);
-      s.off('message:new');
-      s.off('message:updated');
-      s.off('message:deleted');
+    useEffect(() => {
+        const loadMessages = async () => {
+            try {
+                const msgs = await apiRequest<Message[]>(
+                    `/conversations/${id}/messages`
+                );
+                setMessages(msgs);
+            } catch (error) {
+                console.error('Error loading messages:', error);
+            }
+        };
+
+        loadMessages();
+
+        const s = getSocket();
+        s.emit('join:conversation', id);
+
+        const handleNewMessage = (m: Message & { conversationId?: number }) => {
+            if (m && m.conversationId === id) {
+                setMessages((prev) => {
+                    // Prevent duplicates by checking if message already exists
+                    if (prev.some((existing) => existing.id === m.id)) {
+                        return prev;
+                    }
+                    return [...prev, m];
+                });
+            }
+        };
+
+        const handleUpdatedMessage = (m: Message & { id: number }) => {
+            setMessages((prev) =>
+                prev.map((x) => (x.id === m.id ? { ...x, ...m } : x))
+            );
+        };
+
+        const handleDeletedMessage = (payload: { id: number }) => {
+            setMessages((prev) => prev.filter((x) => x.id !== payload.id));
+        };
+
+        s.on('message:new', handleNewMessage);
+        s.on('message:updated', handleUpdatedMessage);
+        s.on('message:deleted', handleDeletedMessage);
+
+        return () => {
+            s.emit('leave:conversation', id);
+            s.off('message:new', handleNewMessage);
+            s.off('message:updated', handleUpdatedMessage);
+            s.off('message:deleted', handleDeletedMessage);
+        };
+    }, [id]);
+
+    useEffect(() => {
+        endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }, [messages]);
+
+    const send = async () => {
+        if (!input.trim() || sending) return;
+
+        const tempContent = input;
+        setInput(''); // Clear input immediately for better UX
+        setSending(true);
+
+        try {
+            const m = await apiRequest<Message>(
+                `/conversations/${id}/messages`,
+                {
+                    method: 'POST',
+                    body: JSON.stringify({ content: tempContent }),
+                }
+            );
+            // Message will be added via WebSocket, so we don't add it here
+        } catch (error) {
+            console.error('Error sending message:', error);
+            setInput(tempContent); // Restore input on error
+        } finally {
+            setSending(false);
+        }
     };
-  }, [id]);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+    const askAI = async () => {
+        if (!aiPrompt.trim() || askingAI) return;
+        setAskingAI(true);
+        try {
+            const res = await apiRequest<{
+                answer: string;
+                aiMessage: Message;
+            }>(`/conversations/${id}/ai`, {
+                method: 'POST',
+                body: JSON.stringify({ prompt: aiPrompt, useHistory }),
+            });
+            closeAI();
+            setAiPrompt('');
+            // AI message will be added via WebSocket
+        } catch (error) {
+            console.error('Error asking AI:', error);
+        } finally {
+            setAskingAI(false);
+        }
+    };
 
-  const send = async () => {
-    if (!input.trim()) return;
-    const m = await apiRequest<Message>(`/conversations/${id}/messages`, {
-      method: 'POST',
-      body: JSON.stringify({ content: input }),
-    });
-    setInput('');
-    setMessages((prev) => [...prev, m]);
-  };
+    const handleContextMenu = (e: React.MouseEvent, messageId: number) => {
+        e.preventDefault();
+        setContextMenu({ x: e.clientX, y: e.clientY, messageId });
+    };
 
-  const askAI = async () => {
-    const res = await apiRequest<{ answer: string; aiMessage: Message }>(`/conversations/${id}/ai`, {
-      method: 'POST',
-      body: JSON.stringify({ prompt: aiPrompt, useHistory }),
-    });
-    setAiOpen(false);
-    setAiPrompt('');
-    setMessages((prev) => [...prev, res.aiMessage]);
-  };
+    const closeContextMenu = () => setContextMenu(null);
 
-  const startEdit = (m: Message) => { setEditingId(m.id); setEditingText(m.content); };
-  const saveEdit = async () => {
-    if (!editingId) return;
-    const updated = await apiRequest<Message>(`/conversations/${id}/messages/${editingId}`, { method: 'PUT', body: JSON.stringify({ content: editingText }) });
-    setMessages((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
-    setEditingId(null); setEditingText('');
-  };
-  const removeMsg = async (messageId: number) => {
-    await apiRequest(`/conversations/${id}/messages/${messageId}`, { method: 'DELETE' });
-    setMessages((prev) => prev.filter((x) => x.id !== messageId));
-  };
+    const startEdit = (messageId: number) => {
+        const message = messages.find((m) => m.id === messageId);
+        if (message) {
+            setEditingId(message.id);
+            setEditingText(message.content);
+        }
+    };
 
-  return (
-    <div className="flex h-screen">
-      <aside className="w-80 border-r p-3 space-y-2 hidden md:block">
-        <div className="font-semibold">Диалоги</div>
-      </aside>
-      <main className="flex-1 flex flex-col">
-        <header className="border-b p-3 flex items-center justify-between">
-          <div className="font-semibold">Чат #{id}</div>
-          <div className="flex items-center gap-2">
-            <button className="border px-3 py-1 rounded" onClick={() => setAiOpen(true)}>Обратиться к ИИ</button>
-          </div>
-        </header>
-        <section className="flex-1 overflow-auto p-3 space-y-2">
-          {messages.map((m) => (
-            <div key={m.id} className={`max-w-[70%] ${m.isAI ? 'bg-purple-50 border-purple-200' : 'bg-gray-50 border-gray-200'} border p-2 rounded`}>
-              <div className="flex items-center justify-between">
-                <div className="text-xs text-gray-500">{m.isAI ? 'AI' : m.sender?.username || 'Вы'}</div>
-                {!m.isAI && me && (
-                  <div className="text-xs text-gray-400 flex gap-2">
-                    <button className="hover:underline" onClick={() => startEdit(m)}>Ред.</button>
-                    <button className="hover:underline" onClick={() => removeMsg(m.id)}>Удалить</button>
-                  </div>
-                )}
-              </div>
-              {editingId === m.id ? (
-                <div className="mt-1 flex gap-2">
-                  <input className="flex-1 border p-1 rounded" value={editingText} onChange={(e) => setEditingText(e.target.value)} />
-                  <button className="border px-2 rounded" onClick={saveEdit}>OK</button>
-                  <button className="border px-2 rounded" onClick={() => { setEditingId(null); setEditingText(''); }}>Отмена</button>
-                </div>
-              ) : (
-                <div className="mt-1">{m.content}</div>
-              )}
-            </div>
-          ))}
-          <div ref={endRef} />
-        </section>
-        <footer className="border-t p-3 flex gap-2">
-          <input className="flex-1 border p-2 rounded" placeholder="Сообщение" value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && send()} />
-          <button className="border px-3 py-1 rounded" onClick={send}>Отправить</button>
-        </footer>
-      </main>
+    const saveEdit = async () => {
+        if (!editingId) return;
+        try {
+            const updated = await apiRequest<Message>(
+                `/conversations/${id}/messages/${editingId}`,
+                {
+                    method: 'PUT',
+                    body: JSON.stringify({ content: editingText }),
+                }
+            );
+            setMessages((prev) =>
+                prev.map((x) => (x.id === updated.id ? updated : x))
+            );
+            setEditingId(null);
+            setEditingText('');
+        } catch (error) {
+            console.error('Error updating message:', error);
+        }
+    };
 
-      {aiOpen && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center">
-          <div className="bg-white w-full max-w-lg p-4 rounded space-y-2">
-            <div className="font-semibold">Вопрос к ИИ</div>
-            <textarea className="w-full h-40 border p-2 rounded" value={aiPrompt} onChange={(e) => setAiPrompt(e.target.value)} />
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={useHistory} onChange={(e) => setUseHistory(e.target.checked)} />
-              Отправить историю чата целиком
-            </label>
-            <div className="flex justify-end gap-2">
-              <button className="border px-3 py-1 rounded" onClick={() => setAiOpen(false)}>Отмена</button>
-              <button className="bg-black text-white px-3 py-1 rounded" onClick={askAI}>Спросить</button>
-            </div>
-          </div>
+    const removeMsg = async (messageId: number) => {
+        try {
+            await apiRequest(`/conversations/${id}/messages/${messageId}`, {
+                method: 'DELETE',
+            });
+            setMessages((prev) => prev.filter((x) => x.id !== messageId));
+        } catch (error) {
+            console.error('Error deleting message:', error);
+        }
+    };
+
+    const handleKeyPress = (e: React.KeyboardEvent) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            send();
+        }
+    };
+
+    return (
+        <div className="flex h-screen bg-gray-50 dark:bg-gray-900">
+            <main className="flex-1 flex flex-col">
+                <header className="border-b border-gray-200 dark:border-gray-700 p-4 bg-white dark:bg-gray-800">
+                    <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-3">
+                            <Button
+                                isIconOnly
+                                variant="light"
+                                size="sm"
+                                onPress={() => router.push('/chat')}
+                                className="md:hidden text-gray-600 dark:text-gray-300"
+                            >
+                                ←
+                            </Button>
+                            <div className="flex items-center gap-3">
+                                <div className="w-8 h-8 rounded-full bg-blue-500 flex items-center justify-center text-white text-sm font-medium">
+                                    #{id}
+                                </div>
+                                <div className="font-semibold text-gray-900 dark:text-gray-100">
+                                    Чат #{id}
+                                </div>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <AIModal
+                                conversationId={id}
+                                messages={messages}
+                            />
+                            <Button
+                                color="danger"
+                                variant="flat"
+                                size="sm"
+                                onPress={() => {
+                                    localStorage.removeItem('token');
+                                    router.push('/auth/login');
+                                }}
+                                className="text-red-600 dark:text-red-400"
+                            >
+                                Выйти
+                            </Button>
+                        </div>
+                    </div>
+                </header>
+
+                <section className="flex-1 overflow-y-auto p-4 space-y-3 bg-gray-50 dark:bg-gray-900">
+                    {messages.length === 0 ? (
+                        <div className="flex items-center justify-center h-full">
+                            <div className="text-center text-gray-500 dark:text-gray-400">
+                                <div className="text-lg mb-2">
+                                    Начните разговор
+                                </div>
+                                <div className="text-sm">
+                                    Отправьте первое сообщение
+                                </div>
+                            </div>
+                        </div>
+                    ) : (
+                        messages.map((message) => (
+                            <Message
+                                key={`message-${message.id}`}
+                                message={message}
+                                currentUserId={me}
+                                isEditing={editingId === message.id}
+                                editingText={editingText}
+                                onStartEdit={() => startEdit(message.id)}
+                                onSaveEdit={saveEdit}
+                                onCancelEdit={() => {
+                                    setEditingId(null);
+                                    setEditingText('');
+                                }}
+                                onEditingTextChange={setEditingText}
+                                onContextMenu={(e) =>
+                                    handleContextMenu(e, message.id)
+                                }
+                            />
+                        ))
+                    )}
+                    <div ref={endRef} />
+                </section>
+
+                <footer className="border-t border-gray-200 dark:border-gray-700 p-4 bg-white dark:bg-gray-800">
+                    <div className="flex gap-3 items-end">
+                        <Textarea
+                            placeholder="Напишите сообщение..."
+                            value={input}
+                            onValueChange={setInput}
+                            onKeyDown={handleKeyPress}
+                            minRows={1}
+                            maxRows={4}
+                            className="flex-1"
+                            classNames={{
+                                inputWrapper:
+                                    'bg-white dark:bg-gray-700 border-gray-300 dark:border-gray-600',
+                                input: 'text-gray-900 dark:text-gray-100',
+                            }}
+                        />
+                        <Button
+                            color="primary"
+                            onPress={send}
+                            isLoading={sending}
+                            disabled={!input.trim()}
+                            className="px-6 bg-blue-600 hover:bg-blue-700 text-white"
+                        >
+                            Отправить
+                        </Button>
+                    </div>
+                </footer>
+            </main>
+
+            {/* Context Menu */}
+            {contextMenu && (
+                <ContextMenu
+                    x={contextMenu.x}
+                    y={contextMenu.y}
+                    onClose={closeContextMenu}
+                    onEdit={() => startEdit(contextMenu.messageId)}
+                    onDelete={() => removeMsg(contextMenu.messageId)}
+                    canEdit={true}
+                />
+            )}
         </div>
-      )}
-    </div>
-  );
+    );
 }
-
-
